@@ -101,20 +101,20 @@ filtering options:
  --drmsd <FLOAT>                  Maximum dRMSD cutoff. Superposition-free, so tolerant of hinged motifs [no limit]
  --top <INT>                      Limit output to top N structures based on IDF score [all]
  --max-evalue <FLOAT>             Maximum E-value: matches (per-match) or structures by their best match
-                                  (per-structure) above it are dropped. Implies --evalue [no limit]
+                                  (per-structure) above it are dropped [no limit]
 
 E-value (MLP-score):
- --evalue                         Compute the MLP-score and its E-value and add the mlp_score and e_value
-                                  columns; results are then sorted by e_value unless --sort-by is given.
-                                  Off by default: the output is the same as without this feature.
-                                  Turned on as well by --max-evalue, by the sort keys mlp_score / e_value and by
-                                  the columns mlp_score / e_value in --format-output
+ (default)                        Every match gets two columns, and results are sorted by e_value unless
+                                  --sort-by is given:
                                   - mlp_score: learned score (0-1, higher is better)
                                   - e_value: expected number of chance matches in this search scoring at least
                                     as high (E = N_q * P, N_q = scored matches of the query)
                                   Matches of 2-32 residues are scored, others are NA. Both use the query's whole
                                   hit list, so --top or filters that drop structures before matching change them.
                                   Not available with --skip-match
+ --no-evalue                      Original output format: no mlp_score / e_value columns, original sort order,
+                                  model not loaded (--max-evalue, the sort keys and columns mlp_score / e_value
+                                  still turn it on)
  --mlp-model <DIR>                Directory with folddisco_mlp_v1.txt and folddisco_evalue_v1.txt to use
                                   instead of the built-in model [built-in]
 
@@ -133,8 +133,8 @@ display options:
                                     e_value (best match), matching_residues, query_residues
                                   - Example: --format-output tid,idf,rmsd,tm_score
  --sort-by <KEYS>                 Comma-separated sort keys with optional :asc or :desc
-                                  [per-match match_score:desc,rmsd:asc; per-structure structure_score:desc,min_rmsd:asc;
-                                   with --evalue: e_value:asc first]
+                                  [e_value:asc, then per-match match_score:desc,rmsd:asc / per-structure
+                                   structure_score:desc,min_rmsd:asc; with --no-evalue without e_value]
                                   - Per-match: match_score (idf x coverage^2 x tm_score), mlp_score, e_value, node_count,
                                     idf, coverage_idf (idf x matched fraction), rmsd, tm_score,
                                     gdt_ts, gdt_ha, chamfer_distance, hausdorff_distance,
@@ -208,9 +208,9 @@ folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco 
 # Only confident, full matches (>= 80% of the query residues within 1 A)
 folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --confident
 
-# Add MLP-score and E-value columns (sorted by E-value), or keep only matches with E-value <= 0.01
-folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --evalue
+# Keep only matches with E-value <= 0.01, or print the original output format (no MLP-score / E-value)
 folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --max-evalue 0.01
+folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --no-evalue
 
 # Novelty evidence for designed motifs, one row per design
 folddisco query -q designs.txt -i index/pdb_folddisco -t 6 --novelty-mode --header
@@ -327,8 +327,8 @@ pub fn query_pdb(env: AppArgs) {
                 QueryMode::PerStructure | QueryMode::SkipMatch
             );
             
-            // MLP-score / E-value: off unless --evalue, or something that needs their values, is given.
-            // Off, the output (columns, order) is exactly the original one and the model is not loaded.
+            // MLP-score / E-value: on by default (`evalue`), off with --no-evalue unless something that needs
+            // their values is given. Off, the output (columns, order) is the original one and no model is loaded.
             let columns_need_evalue = format_output.as_deref().map_or(false, |cols| {
                 cols.split(',').any(|c| matches!(c.trim(), "mlp_score" | "e_value"))
             });
@@ -336,8 +336,9 @@ pub fn query_pdb(env: AppArgs) {
                 MatchSortStrategy::from_str(&sort_by).map_or(false, |s| s.uses_evalue())
                 || StructureSortStrategy::from_str(&sort_by).map_or(false, |s| s.uses_evalue())
             );
-            let evalue_requested = evalue || evalue_cutoff < f64::MAX || columns_need_evalue || sort_needs_evalue;
-            if evalue_requested && skip_match {
+            let evalue_explicit = evalue_cutoff < f64::MAX || columns_need_evalue || sort_needs_evalue;
+            let evalue_requested = evalue || evalue_explicit;
+            if evalue_explicit && skip_match {
                 print_log_msg(WARN, "MLP-score / E-value need residue matching; ignored with --skip-match");
             }
             let use_evalue = evalue_requested && !skip_match;
@@ -376,7 +377,7 @@ pub fn query_pdb(env: AppArgs) {
             let column_refs: Option<Vec<&str>> = parsed_columns.as_ref().map(|cols| {
                 cols.iter().map(|s| s.as_str()).collect()
             });
-            // without --format-output, --evalue adds mlp_score and e_value to the default columns
+            // without --format-output, mlp_score and e_value are added to the default columns
             // (superpose / web columns are left as they are: the web view parses them)
             let match_columns: Option<Vec<&str>> = match &column_refs {
                 Some(cols) => Some(cols.clone()),
@@ -523,7 +524,7 @@ pub fn query_pdb(env: AppArgs) {
             // #[cfg(not(feature = "foldcomp"))]
             // let using_foldcomp = false;
 
-            // MLP-score model and its E-value null; loaded once, shared by all queries, only with --evalue
+            // MLP-score model and its E-value null; loaded once, shared by all queries (not with --no-evalue)
             let scorer: Option<MlpScorer> = if !use_evalue {
                 None
             } else {
@@ -718,7 +719,7 @@ pub fn query_pdb(env: AppArgs) {
                 drop(query_residues);
                 let match_filter= MatchFilter::new(
                     // E-value is checked below instead: MatchFilter would also drop unscored
-                    // matches (NaN E-value) when no --evalue is given
+                    // matches (NaN E-value) when no --max-evalue is given
                     connected_node_count, connected_node_ratio, idf_score_cutoff, f64::MAX,
                     rmsd_cutoff, tm_score_cutoff, gdt_ts_cutoff, gdt_ha_cutoff,
                     chamfer_distance_cutoff, hausdorff_distance_cutoff, drmsd_cutoff,

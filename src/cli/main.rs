@@ -83,7 +83,7 @@ fn parse_arg() -> Result<AppArgs, Box<dyn std::error::Error>> {
             drmsd_cutoff: args.value_from_str("--drmsd").unwrap_or(0.0),
             // MLP-score + E-value columns (off by default); --max-evalue filters and implies --evalue
             evalue_cutoff: args.opt_value_from_str("--max-evalue")?.unwrap_or(f64::MAX),
-            evalue: args.contains("--evalue"),
+            evalue: !args.contains("--no-evalue"),   // on by default; --no-evalue = original output
             top_n: args.value_from_str("--top").unwrap_or(usize::MAX),
             web_mode: args.contains("--web"), // Web mode for output
             // Hash sampling and scoring
