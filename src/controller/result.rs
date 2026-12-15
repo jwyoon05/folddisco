@@ -350,6 +350,22 @@ pub const STRUCTURE_RESULT_DEFAULT_COLUMNS: &[&str] = &[
     "edge_count",
     "max_node_cov",
     "min_rmsd",
+    "nres",
+    "plddt",
+    "matching_residues",
+    "db_key",
+    "query_residues",
+];
+
+/// Default StructureResult columns with `--evalue`: the defaults plus the best MLP-score and E-value
+pub const STRUCTURE_RESULT_EVALUE_COLUMNS: &[&str] = &[
+    "tid",
+    "idf",
+    "total_match_count",
+    "node_count",
+    "edge_count",
+    "max_node_cov",
+    "min_rmsd",
     "mlp_score",
     "e_value",
     "nres",
@@ -379,6 +395,16 @@ pub fn structure_result_default_formatter<'a>(
 
 /// Default column keys for MatchResult output
 pub const MATCH_RESULT_DEFAULT_COLUMNS: &[&str] = &[
+    "tid",
+    "node_count",
+    "idf",
+    "rmsd",
+    "matching_residues",
+    "query_residues",
+];
+
+/// Default MatchResult columns with `--evalue`: the defaults plus MLP-score and E-value
+pub const MATCH_RESULT_EVALUE_COLUMNS: &[&str] = &[
     "tid",
     "node_count",
     "idf",

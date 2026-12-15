@@ -28,7 +28,8 @@ use crate::controller::count_query::count_query;
 use crate::controller::mlp_score::{best_per_structure, MlpScorer};
 use crate::controller::result::{
     convert_structure_query_result_to_match_query_results, format_residue_matches,
-    sort_and_print_match_query_result, sort_and_print_structure_query_result, StructureResult
+    sort_and_print_match_query_result, sort_and_print_structure_query_result, StructureResult,
+    MATCH_RESULT_EVALUE_COLUMNS, STRUCTURE_RESULT_EVALUE_COLUMNS,
 };
 use crate::controller::retrieve::retrieval_wrapper;
 use crate::index::indextable::load_folddisco_index;
@@ -99,16 +100,23 @@ filtering options:
  --hausdorff <FLOAT>              Maximum Hausdorff distance cutoff (max nearest-neighbour distance) [no limit]
  --drmsd <FLOAT>                  Maximum dRMSD cutoff. Superposition-free, so tolerant of hinged motifs [no limit]
  --top <INT>                      Limit output to top N structures based on IDF score [all]
- --evalue <FLOAT>                 Maximum MLP-score E-value: matches (per-match) or structures by their
-                                  best match (per-structure) above it are dropped [no limit]
+ --max-evalue <FLOAT>             Maximum E-value: matches (per-match) or structures by their best match
+                                  (per-structure) above it are dropped. Implies --evalue [no limit]
 
-MLP-score:
+E-value (MLP-score):
+ --evalue                         Compute the MLP-score and its E-value and add the mlp_score and e_value
+                                  columns; results are then sorted by e_value unless --sort-by is given.
+                                  Off by default: the output is the same as without this feature.
+                                  Turned on as well by --max-evalue, by the sort keys mlp_score / e_value and by
+                                  the columns mlp_score / e_value in --format-output
+                                  - mlp_score: learned score (0-1, higher is better)
+                                  - e_value: expected number of chance matches in this search scoring at least
+                                    as high (E = N_q * P, N_q = scored matches of the query)
+                                  Matches of 2-32 residues are scored, others are NA. Both use the query's whole
+                                  hit list, so --top or filters that drop structures before matching change them.
+                                  Not available with --skip-match
  --mlp-model <DIR>                Directory with folddisco_mlp_v1.txt and folddisco_evalue_v1.txt to use
                                   instead of the built-in model [built-in]
-                                  Every match of 2-32 residues gets mlp_score (learned score, higher is better)
-                                  and e_value (expected chance matches per query at least as high). Both use the
-                                  query's whole hit list, so --top or filters that drop structures before matching
-                                  change them; NA with --skip-match
 
 display options:
  --header                         Print header in output
@@ -116,16 +124,17 @@ display options:
  --per-structure                  Print output per structure
  --per-match                      Print output per match. Not working with --skip-match
  --format-output <KEYS>           Comma-separated column names to output
-                                  - Per-match: qid, tid, nid, db_key, node_count, idf, coverage_idf, match_score, mlp_score,
-                                    e_value, rmsd, matching_residues, u_matrix, t_vector, matching_coordinates,
-                                    query_residues, tm_score, gdt_ts, gdt_ha, chamfer_distance, hausdorff_distance,
-                                    drmsd, max_dist_deviation
+                                  - Per-match: qid, tid, nid, db_key, node_count, idf, coverage_idf, match_score, rmsd,
+                                    matching_residues, u_matrix, t_vector, matching_coordinates, query_residues,
+                                    tm_score, gdt_ts, gdt_ha, chamfer_distance, hausdorff_distance, drmsd,
+                                    max_dist_deviation, mlp_score, e_value
                                   - Per-structure: qid, tid, nid, db_key, total_match_count, node_count, edge_count, idf, nres,
                                     plddt, max_node_cov, min_rmsd, min_drmsd, structure_score, mlp_score (best match),
                                     e_value (best match), matching_residues, query_residues
                                   - Example: --format-output tid,idf,rmsd,tm_score
  --sort-by <KEYS>                 Comma-separated sort keys with optional :asc or :desc
-                                  [per-match match_score:desc,rmsd:asc; per-structure structure_score:desc,min_rmsd:asc]
+                                  [per-match match_score:desc,rmsd:asc; per-structure structure_score:desc,min_rmsd:asc;
+                                   with --evalue: e_value:asc first]
                                   - Per-match: match_score (idf x coverage^2 x tm_score), mlp_score, e_value, node_count,
                                     idf, coverage_idf (idf x matched fraction), rmsd, tm_score,
                                     gdt_ts, gdt_ha, chamfer_distance, hausdorff_distance,
@@ -199,8 +208,9 @@ folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco 
 # Only confident, full matches (>= 80% of the query residues within 1 A)
 folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --confident
 
-# Rank matches by MLP-score and keep those with E-value <= 0.01
-folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --sort-by mlp_score --evalue 0.01
+# Add MLP-score and E-value columns (sorted by E-value), or keep only matches with E-value <= 0.01
+folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --evalue
+folddisco query -p query/4CHA.pdb -q B57,B102,C195 -i index/h_sapiens_folddisco -t 6 --max-evalue 0.01
 
 # Novelty evidence for designed motifs, one row per design
 folddisco query -q designs.txt -i index/pdb_folddisco -t 6 --novelty-mode --header
@@ -266,6 +276,7 @@ pub fn query_pdb(env: AppArgs) {
             chamfer_distance_cutoff,
             hausdorff_distance_cutoff,
             drmsd_cutoff,
+            evalue,
             evalue_cutoff,
             top_n,
             web_mode,
@@ -316,9 +327,24 @@ pub fn query_pdb(env: AppArgs) {
                 QueryMode::PerStructure | QueryMode::SkipMatch
             );
             
+            // MLP-score / E-value: off unless --evalue, or something that needs their values, is given.
+            // Off, the output (columns, order) is exactly the original one and the model is not loaded.
+            let columns_need_evalue = format_output.as_deref().map_or(false, |cols| {
+                cols.split(',').any(|c| matches!(c.trim(), "mlp_score" | "e_value"))
+            });
+            let sort_needs_evalue = !sort_by.is_empty() && (
+                MatchSortStrategy::from_str(&sort_by).map_or(false, |s| s.uses_evalue())
+                || StructureSortStrategy::from_str(&sort_by).map_or(false, |s| s.uses_evalue())
+            );
+            let evalue_requested = evalue || evalue_cutoff < f64::MAX || columns_need_evalue || sort_needs_evalue;
+            if evalue_requested && skip_match {
+                print_log_msg(WARN, "MLP-score / E-value need residue matching; ignored with --skip-match");
+            }
+            let use_evalue = evalue_requested && !skip_match;
+
             let match_sort_strategy = if !use_structure_sort {
                 if sort_by.is_empty() {
-                    MatchSortStrategy::default()
+                    if use_evalue { MatchSortStrategy::by_evalue() } else { MatchSortStrategy::default() }
                 } else {
                     MatchSortStrategy::from_str(&sort_by)
                         .unwrap_or_else(|e| {
@@ -332,7 +358,7 @@ pub fn query_pdb(env: AppArgs) {
             
             let structure_sort_strategy = if use_structure_sort {
                 if sort_by.is_empty() {
-                    StructureSortStrategy::default()
+                    if use_evalue { StructureSortStrategy::by_evalue() } else { StructureSortStrategy::default() }
                 } else {
                     StructureSortStrategy::from_str(&sort_by)
                         .unwrap_or_else(|e| {
@@ -350,6 +376,18 @@ pub fn query_pdb(env: AppArgs) {
             let column_refs: Option<Vec<&str>> = parsed_columns.as_ref().map(|cols| {
                 cols.iter().map(|s| s.as_str()).collect()
             });
+            // without --format-output, --evalue adds mlp_score and e_value to the default columns
+            // (superpose / web columns are left as they are: the web view parses them)
+            let match_columns: Option<Vec<&str>> = match &column_refs {
+                Some(cols) => Some(cols.clone()),
+                None if use_evalue && !output_with_superpose => Some(MATCH_RESULT_EVALUE_COLUMNS.to_vec()),
+                None => None,
+            };
+            let structure_columns: Option<Vec<&str>> = match &column_refs {
+                Some(cols) => Some(cols.clone()),
+                None if use_evalue => Some(STRUCTURE_RESULT_EVALUE_COLUMNS.to_vec()),
+                None => None,
+            };
 
             if verbose  {
                 if use_structure_sort {
@@ -485,12 +523,8 @@ pub fn query_pdb(env: AppArgs) {
             // #[cfg(not(feature = "foldcomp"))]
             // let using_foldcomp = false;
 
-            // MLP-score model and its E-value null; loaded once, shared by all queries.
-            // Matches only exist with residue matching, so --skip-match needs no model.
-            let scorer: Option<MlpScorer> = if skip_match {
-                if evalue_cutoff < f64::MAX {
-                    print_log_msg(WARN, "--evalue needs residue matching; ignored with --skip-match");
-                }
+            // MLP-score model and its E-value null; loaded once, shared by all queries, only with --evalue
+            let scorer: Option<MlpScorer> = if !use_evalue {
                 None
             } else {
                 match MlpScorer::load(mlp_model.as_deref()) {
@@ -725,7 +759,7 @@ pub fn query_pdb(env: AppArgs) {
                             sort_and_print_match_query_result(
                                 &mut match_results, top_n, 
                                 &output_path, &pdb_path, &query_string, 
-                                column_refs.as_deref(), output_with_superpose, header, verbose,
+                                match_columns.as_deref(), output_with_superpose, header, verbose,
                                 match_sort_strategy.clone(), chain_separator,
                             );
                         }
@@ -803,7 +837,7 @@ pub fn query_pdb(env: AppArgs) {
                         } else {
                             sort_and_print_structure_query_result(
                                 &mut queried_from_indices, &output_path, 
-                                &pdb_path, &query_string, column_refs.as_deref(), header, verbose, structure_sort_strategy.clone(), chain_separator,
+                                &pdb_path, &query_string, structure_columns.as_deref(), header, verbose, structure_sort_strategy.clone(), chain_separator,
                             );
                         }
                     }
@@ -1024,6 +1058,7 @@ mod tests {
             chamfer_distance_cutoff: 0.0,
             hausdorff_distance_cutoff: 0.0,
             drmsd_cutoff: 0.0,
+            evalue: false,
             evalue_cutoff: f64::MAX,
             top_n: 1000,
             web_mode: false,
@@ -1089,6 +1124,7 @@ mod tests {
                 chamfer_distance_cutoff: 0.0,
                 hausdorff_distance_cutoff: 0.0,
                 drmsd_cutoff: 0.0,
+                evalue: false,
                 evalue_cutoff: f64::MAX,
                 top_n: 1000,
                 web_mode: false,
@@ -1154,6 +1190,7 @@ mod tests {
             chamfer_distance_cutoff: 0.0,
             hausdorff_distance_cutoff: 0.0,
             drmsd_cutoff: 0.0,
+            evalue: false,
             evalue_cutoff: f64::MAX,
             top_n: 1000,
             web_mode: false,

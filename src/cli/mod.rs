@@ -69,7 +69,9 @@ pub enum AppArgs {
         chamfer_distance_cutoff: f32,
         hausdorff_distance_cutoff: f32,
         drmsd_cutoff: f32,
-        // Maximum MLP-score E-value (matches; structures by their best match); f64::MAX = off
+        // --evalue: compute the MLP-score and its E-value and print them (off: original output, no model)
+        evalue: bool,
+        // --max-evalue: maximum E-value (matches; structures by their best match); implies --evalue; f64::MAX = off
         evalue_cutoff: f64,
         top_n: usize,
         web_mode: bool,

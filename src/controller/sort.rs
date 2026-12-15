@@ -259,6 +259,20 @@ impl MatchSortStrategy {
             .then_by_default(SortKey::Rmsd)
     }
 
+    /// Default with `--evalue`: E-value (asc) -> match_score (desc) -> RMSD (asc).
+    /// Unscored matches (NA E-value) sort last, in the usual match_score order.
+    pub fn by_evalue() -> Self {
+        Self::new()
+            .then_by_default(SortKey::Evalue)
+            .then_by_default(SortKey::MatchScore)
+            .then_by_default(SortKey::Rmsd)
+    }
+
+    /// True if any key needs the MLP-score / E-value to be computed
+    pub fn uses_evalue(&self) -> bool {
+        self.keys.iter().any(|(k, _)| matches!(k, SortKey::MlpScore | SortKey::Evalue))
+    }
+
     /// NodeCount (desc) -> TM-score (desc) -> RMSD (asc)
     pub fn by_node_count_tm_score() -> Self {
         Self::new()
@@ -505,6 +519,19 @@ impl StructureSortStrategy {
         Self::new()
             .then_by_default(StructureSortKey::MlpScore)
             .then_by_default(StructureSortKey::MinRmsd)
+    }
+
+    /// Default with `--evalue`: smallest E-value (asc) -> structure_score (desc) -> MinRmsd (asc)
+    pub fn by_evalue() -> Self {
+        Self::new()
+            .then_by_default(StructureSortKey::Evalue)
+            .then_by_default(StructureSortKey::StructureScore)
+            .then_by_default(StructureSortKey::MinRmsd)
+    }
+
+    /// True if any key needs the MLP-score / E-value to be computed
+    pub fn uses_evalue(&self) -> bool {
+        self.keys.iter().any(|(k, _)| matches!(k, StructureSortKey::MlpScore | StructureSortKey::Evalue))
     }
 }
 
@@ -871,6 +898,17 @@ mod tests {
         assert_eq!(strategy.compare(&result_a, &result_b), Ordering::Less);
         assert_eq!(strategy.compare(&result_c, &result_b), Ordering::Greater);
         println!("Passed MLP-score / E-value tests.");
+    }
+
+    #[test]
+    fn evalue_strategies() {
+        assert!(MatchSortStrategy::by_evalue().uses_evalue());
+        assert!(!MatchSortStrategy::default().uses_evalue());
+        assert!(MatchSortStrategy::from_str("idf,e_value").unwrap().uses_evalue());
+        assert!(MatchSortStrategy::from_str("mlp_score").unwrap().uses_evalue());
+        assert!(StructureSortStrategy::by_evalue().uses_evalue());
+        assert!(!StructureSortStrategy::default().uses_evalue());
+        assert!(StructureSortStrategy::from_str("evalue").unwrap().uses_evalue());
     }
 
     #[test]

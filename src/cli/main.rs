@@ -81,8 +81,9 @@ fn parse_arg() -> Result<AppArgs, Box<dyn std::error::Error>> {
             chamfer_distance_cutoff: args.value_from_str("--chamfer").unwrap_or(0.0),
             hausdorff_distance_cutoff: args.value_from_str("--hausdorff").unwrap_or(0.0),
             drmsd_cutoff: args.value_from_str("--drmsd").unwrap_or(0.0),
-            // MLP-score E-value cutoff; off unless given
-            evalue_cutoff: args.opt_value_from_str("--evalue")?.unwrap_or(f64::MAX),
+            // MLP-score + E-value columns (off by default); --max-evalue filters and implies --evalue
+            evalue_cutoff: args.opt_value_from_str("--max-evalue")?.unwrap_or(f64::MAX),
+            evalue: args.contains("--evalue"),
             top_n: args.value_from_str("--top").unwrap_or(usize::MAX),
             web_mode: args.contains("--web"), // Web mode for output
             // Hash sampling and scoring
