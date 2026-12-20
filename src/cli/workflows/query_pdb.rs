@@ -25,7 +25,9 @@ use crate::controller::expand::{IndexExpansion, ToleranceConfig};
 use crate::controller::query::{index_matching_substitutions, make_query_map, parse_threshold_string, resolve_query_substitutions};
 use crate::controller::substitution::SubstitutionScheme;
 use crate::controller::count_query::count_query;
-use crate::controller::mlp_score::{best_per_structure, MlpScorer};
+use crate::controller::mlp_score::{
+    best_per_structure, piece_ranges, score_long_query_matches, MlpScorer, PieceHit, QueryPiece, MAX_NODES,
+};
 use crate::controller::result::{
     convert_structure_query_result_to_match_query_results, format_residue_matches,
     sort_and_print_match_query_result, sort_and_print_structure_query_result, StructureResult,
@@ -109,9 +111,16 @@ E-value (MLP-score):
                                   - mlp_score: learned score (0-1, higher is better)
                                   - e_value: expected number of chance matches in this search scoring at least
                                     as high (E = N_q * P, N_q = scored matches of the query)
-                                  Matches of 2-32 residues are scored, others are NA. Both use the query's whole
-                                  hit list, so --top or filters that drop structures before matching change them.
-                                  Not available with --skip-match
+                                  The model and its null are calibrated for motifs of 2-32 residues:
+                                  - query of 2-32 residues: every match of 2+ residues is scored (1-residue
+                                    matches are NA)
+                                  - longer query: cut into pieces of at most 32 residues, each searched and
+                                    scored on its own; a match takes the piece matches that place the same
+                                    residues, and their P-values are merged (e x geometric mean, a piece
+                                    without a matching placement counts as P = 1). Takes one extra search
+                                    per piece; residues must be given with -q
+                                  Both use the query's whole hit list, so --top or filters that drop structures
+                                  before matching change them. NA values sort last. Not available with --skip-match
  --no-evalue                      Original output format: no mlp_score / e_value columns, original sort order,
                                   model not loaded (--max-evalue, the sort keys and columns mlp_score / e_value
                                   still turn it on)
@@ -563,6 +572,7 @@ pub fn query_pdb(env: AppArgs) {
                 } else {
                     query_residues.len()
                 };
+                let raw_query_string = query_string.clone();   // as given: the pieces of a long query keep its tokens
                 let query_string = if query_residues.is_empty() {
                     query_string
                 } else {
@@ -715,6 +725,161 @@ pub fn query_pdb(env: AppArgs) {
 
                     query_count_vec.retain(|(_, v)| structure_filter.filter_after_matching(v));
                 }
+
+                // A query longer than the model's range (MAX_NODES residues) is scored in pieces: every
+                // piece is searched and scored as a query of its own, and each match of the whole query
+                // takes its pieces' P-values (controller::mlp_score::score_long_query_matches)
+                let long_query = scorer.is_some() && residue_count > MAX_NODES;
+                let mut pieces: Vec<QueryPiece> = Vec::new();
+                let mut pieces_ready = false;
+                if let (true, Some(scorer)) = (long_query, scorer.as_ref()) {
+                    // one query token per residue, in the order of the whole query (ranges are expanded)
+                    let mut tokens: Vec<(String, usize)> = Vec::new();   // (token, slot in the whole query)
+                    let mut complete = !query_residues.is_empty();
+                    for token in raw_query_string.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()) {
+                        let (token_residues, _) = parse_query_string(&token.to_string(), query_structure.chains[0]);
+                        for r in token_residues.iter() {
+                            match query_residues.iter().position(|q| q == r) {
+                                Some(slot) => tokens.push((
+                                    if token_residues.len() == 1 {
+                                        token.to_string()
+                                    } else {
+                                        res_chain_to_string(&vec![r.clone()], chain_separator)
+                                    },
+                                    slot,
+                                )),
+                                None => complete = false,
+                            }
+                        }
+                    }
+                    tokens.sort_by_key(|t| t.1);
+                    complete = complete && tokens.len() == query_residues.len();
+                    if complete {
+                        for range in piece_ranges(tokens.len()) {
+                            let piece_string = tokens[range].iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join(",");
+                            let (piece_residues, piece_aa_substitutions) = parse_query_string(&piece_string, query_structure.chains[0]);
+                            let positions: Vec<usize> = piece_residues.iter()
+                                .filter_map(|r| query_residues.iter().position(|q| q == r)).collect();
+                            if positions.len() != piece_residues.len() {
+                                complete = false;
+                                break;
+                            }
+                            let piece_len = piece_residues.len();
+                            // the same search as for a whole query, with neutral filters
+                            let p_substitutions = resolve_query_substitutions(
+                                &query_structure, &piece_residues, &piece_aa_substitutions,
+                                scheme.unwrap_or(SubstitutionScheme::Blosum62), scheme.is_some(), serial_query,
+                            );
+                            let (p_map, p_indices, p_aa_dist_map) = make_query_map(
+                                &pdb_path, &piece_residues, hash_type, num_bin_dist, num_bin_angle, multiple_bin,
+                                &tolerance, &p_substitutions, dist_cutoff, serial_query,
+                                &Some(&index), total_structures
+                            );
+                            let p_query = p_map.keys().cloned().collect::<Vec<_>>();
+                            let p_matching_map = matching_tolerance.as_ref().map(|matching_tolerance| {
+                                let substitutions = match index_expansion.as_ref().and_then(|e| e.scheme) {
+                                    Some(index_scheme) => index_matching_substitutions(
+                                        &query_structure, &piece_residues, &p_substitutions, index_scheme, serial_query,
+                                    ),
+                                    None => p_substitutions.clone(),
+                                };
+                                let (map, _, aa_dist_map) = make_query_map(
+                                    &pdb_path, &piece_residues, hash_type, num_bin_dist, num_bin_angle, multiple_bin,
+                                    matching_tolerance, &substitutions, dist_cutoff, serial_query,
+                                    &Some(&index), total_structures
+                                );
+                                let hashes = map.keys().cloned().collect::<Vec<_>>();
+                                (map, hashes, aa_dist_map)
+                            });
+                            let (pm_map, pm_query, pm_aa_dist_map) = match &p_matching_map {
+                                Some((map, hashes, aa_dist_map)) => (map, hashes, aa_dist_map),
+                                None => (&p_map, &p_query, &p_aa_dist_map),
+                            };
+                            if p_query.is_empty() {
+                                pieces.push(QueryPiece { positions, hits: Vec::new() });   // no hashes: P = 1 for this piece
+                                continue;
+                            }
+                            let piece_filter = StructureFilter::new(
+                                0, 0, 0.0, 0.0, num_res_cutoff, plddt_cutoff, 0, 0.0, 0.0, 0.0, piece_len,
+                            );
+                            let piece_count_map = count_query(
+                                &p_query, &p_map, &index, &lookup,
+                                sampling_ratio, sampling_count, freq_filter, length_penalty
+                            );
+                            let mut piece_vec: Vec<(usize, StructureResult)> = piece_count_map.into_par_iter().filter(|(_k, v)| {
+                                piece_filter.filter_before_matching(v)
+                            }).collect();
+                            piece_vec.par_sort_by(|a, b| b.1.idf.partial_cmp(&a.1.idf).unwrap());
+                            if top_n != usize::MAX {
+                                piece_vec.truncate(top_n);
+                            }
+                            piece_vec.par_iter_mut().for_each(|(_, v)| {
+                                let joined_path;
+                                let resolved_tid: &str = if std::path::Path::new(&v.tid).is_file() {
+                                    &v.tid
+                                } else {
+                                    joined_path = resolve_tid_path_from_index_prefix(&v.tid, &index_prefix);
+                                    &joined_path
+                                };
+                        
+                                #[cfg(not(feature = "foldcomp"))]
+                                let retrieval_result = retrieval_wrapper(
+                                    resolved_tid, MIN_CONNECTED_COMPONENT_SIZE, pm_query,
+                                    hash_type, num_bin_dist, num_bin_angle, multiple_bin, dist_cutoff,
+                                    pm_map, &query_structure, &p_indices,
+                                    pm_aa_dist_map, ca_dist_threshold, partial_fit
+                                );
+                                #[cfg(feature = "foldcomp")]
+                                let retrieval_result = if using_foldcomp {
+                                    retrieval_wrapper_for_foldcompdb(
+                                        v.db_key, MIN_CONNECTED_COMPONENT_SIZE, pm_query,
+                                        hash_type, num_bin_dist, num_bin_angle, multiple_bin, dist_cutoff,
+                                        pm_map, &query_structure, &p_indices,
+                                        pm_aa_dist_map, ca_dist_threshold, partial_fit,
+                                        &foldcomp_db_reader
+                                    )
+                                } else {
+                                    retrieval_wrapper(
+                                        resolved_tid, MIN_CONNECTED_COMPONENT_SIZE, pm_query,
+                                        hash_type, num_bin_dist, num_bin_angle, multiple_bin, dist_cutoff,
+                                        pm_map, &query_structure, &p_indices,
+                                        pm_aa_dist_map, ca_dist_threshold, partial_fit,
+                                    )
+                                };
+                                v.matching_residues = retrieval_result.0;
+                                v.matching_residues_processed = retrieval_result.1;
+                                v.max_matching_node_count = retrieval_result.2;
+                                v.min_rmsd_with_max_match = retrieval_result.3;
+                                v.min_drmsd_with_max_match = retrieval_result.4;
+                            });
+                            piece_vec.retain(|(_, v)| piece_filter.filter_after_matching(v));
+                            let piece_matches = convert_structure_query_result_to_match_query_results(
+                                &piece_vec, skip_ca_match, total_structures as usize, piece_len
+                            );
+                            let piece_scores = scorer.probability_pvalues(&piece_matches, piece_len);
+                            let hits: Vec<PieceHit> = piece_matches.iter().zip(piece_scores)
+                                .filter(|(_, (_, pvalue))| pvalue.is_finite())
+                                .map(|((key, m), (probability, pvalue))| PieceHit {
+                                    key: *key, residues: m.matching_residues.clone(), probability, pvalue,
+                                }).collect();
+                            pieces.push(QueryPiece { positions, hits });
+                        }
+                    }
+                    pieces_ready = complete && !pieces.is_empty();
+                    if !pieces_ready {
+                        pieces.clear();
+                        print_log_msg(WARN, &format!(
+                            "{}: query of {} residues is longer than {} and could not be cut into pieces \
+                             (give its residues with -q); mlp_score and e_value are NA",
+                            &pdb_path, residue_count, MAX_NODES
+                        ));
+                    } else if verbose {
+                        print_log_msg(INFO, &format!(
+                            "Query of {} residues scored in {} pieces of at most {} residues ({} piece matches)",
+                            residue_count, pieces.len(), MAX_NODES, pieces.iter().map(|p| p.hits.len()).sum::<usize>()
+                        ));
+                    }
+                }
                 let mut queried_from_indices = query_count_vec;
                 drop(query_residues);
                 let match_filter= MatchFilter::new(
@@ -734,7 +899,11 @@ pub fn query_pdb(env: AppArgs) {
                         );
                         // Scored over the whole hit list, before match filters
                         if let Some(scorer) = scorer.as_ref() {
-                            scorer.score_matches(&mut match_results, residue_count);
+                            if !long_query {
+                                scorer.score_matches(&mut match_results, residue_count);
+                            } else if pieces_ready {
+                                score_long_query_matches(&mut match_results, &pieces);
+                            }
                         }
                         match_results.retain(|(_, v)| match_filter.filter(v));
                         if evalue_cutoff < f64::MAX {
@@ -771,7 +940,11 @@ pub fn query_pdb(env: AppArgs) {
                             total_structures as usize, residue_count
                         );
                         if let Some(scorer) = scorer.as_ref() {
-                            scorer.score_matches(&mut match_results, residue_count);
+                            if !long_query {
+                                scorer.score_matches(&mut match_results, residue_count);
+                            } else if pieces_ready {
+                                score_long_query_matches(&mut match_results, &pieces);
+                            }
                         }
                         match_results.retain(|(_, v)| match_filter.filter(v));
                         if evalue_cutoff < f64::MAX {
@@ -796,7 +969,11 @@ pub fn query_pdb(env: AppArgs) {
                                     &queried_from_indices, skip_ca_match,
                                     total_structures as usize, residue_count
                                 );
-                                scorer.score_matches(&mut match_results, residue_count);
+                                if !long_query {
+                                    scorer.score_matches(&mut match_results, residue_count);
+                                } else if pieces_ready {
+                                    score_long_query_matches(&mut match_results, &pieces);
+                                }
                                 best_per_structure(&match_results)
                             };
                             for (k, v) in queried_from_indices.iter_mut() {

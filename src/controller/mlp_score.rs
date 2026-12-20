@@ -16,11 +16,20 @@
 //! only matches with 2..=32 matched residues and finite IDF and TM-score are scored, a missing
 //! RMSD counts as 999, and every query-level statistic is taken over those scored matches.
 //! Scores therefore depend on the hit list, so they are computed before any user filter.
+//!
+//! Queries longer than 32 residues are outside that range, so they are scored in pieces
+//! (`piece_ranges`, `score_long_query_matches`): the query is cut into contiguous pieces of at most
+//! 32 residues, every piece is searched and scored as a query of its own (in range), and a match of
+//! the whole query takes, per piece, the P-value of the piece match that places the same query
+//! residues on the same target residues (P = 1 if there is none). The piece P-values are merged with
+//! e x geometric mean, a valid P-value whatever the dependence between the pieces (Vovk & Wang,
+//! Biometrika 2020), and E = N_matches * P.
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::result::MatchResult;
+use super::ResidueMatch;
 
 const MODEL_TXT: &str = include_str!("model/folddisco_mlp_v1.txt");
 const EVALUE_TXT: &str = include_str!("model/folddisco_evalue_v1.txt");
@@ -370,6 +379,21 @@ impl MlpScorer {
         out
     }
 
+    /// (probability 0-1, null P-value) of every match of one query search; NaN where unscored.
+    /// Used for the pieces of a long query (`score_long_query_matches`).
+    pub fn probability_pvalues(&self, matches: &[(usize, MatchResult)], query_len: usize) -> Vec<(f32, f64)> {
+        let inputs: Vec<MatchInput> = matches.iter().map(|(_, m)| MatchInput::from_match(m)).collect();
+        let idx: Vec<usize> = (0..inputs.len()).filter(|&i| inputs[i].scorable()).collect();
+        let sub: Vec<MatchInput> = idx.iter().map(|&i| inputs[i]).collect();
+        let feats = compute_features(&sub, query_len);
+        let logits: Vec<f32> = feats.par_iter().map(|f| self.model.forward(f)).collect();
+        let mut out = vec![(f32::NAN, f64::NAN); inputs.len()];
+        for (k, &i) in idx.iter().enumerate() {
+            out[i] = (logit_to_probability(logits[k]), self.evalue.pvalue(logits[k] as f64).clamp(P_FLOOR, 1.0));
+        }
+        out
+    }
+
     /// Fill `mlp_score` (probability, 0-1) and `evalue` (from the raw logit) of every match of
     /// one query, in place
     pub fn score_matches(&self, matches: &mut [(usize, MatchResult)], query_len: usize) {
@@ -386,6 +410,113 @@ impl MlpScorer {
 /// logit; the sigmoid is monotone, so ranks and E-values are the same either way. NaN stays NaN.
 pub fn logit_to_probability(logit: f32) -> f32 {
     (1.0 / (1.0 + (-(logit as f64)).exp())) as f32
+}
+
+// ── queries longer than MAX_NODES: scored in pieces ─────────────────────────────
+
+/// One scored match of a piece search
+pub struct PieceHit {
+    /// Structure key (first element of the result tuple)
+    pub key: usize,
+    /// Matched target residue per residue of the piece (None = unmatched)
+    pub residues: Vec<ResidueMatch>,
+    pub probability: f32,
+    pub pvalue: f64,
+}
+
+/// One piece of a long query and the scored matches of its own search
+pub struct QueryPiece {
+    /// Slot of every piece residue in the whole query's `matching_residues`
+    pub positions: Vec<usize>,
+    pub hits: Vec<PieceHit>,
+}
+
+/// Contiguous, balanced pieces of at most `MAX_NODES` residues covering `0..n`
+/// (33 -> 17 + 16, 41 -> 21 + 20, 70 -> 24 + 23 + 23). One range if `n <= MAX_NODES`.
+pub fn piece_ranges(n: usize) -> Vec<std::ops::Range<usize>> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = (n + MAX_NODES - 1) / MAX_NODES;
+    let (base, extra) = (n / k, n % k);
+    let mut out = Vec::with_capacity(k);
+    let mut start = 0;
+    for i in 0..k {
+        let len = base + usize::from(i < extra);
+        out.push(start..start + len);
+        start += len;
+    }
+    out
+}
+
+/// e x geometric mean of P-values: a valid P-value under any dependence between them
+/// (Vovk & Wang 2020). Capped at 1; an empty list gives 1.
+pub fn merge_pvalues(pvalues: &[f64]) -> f64 {
+    if pvalues.is_empty() {
+        return 1.0;
+    }
+    let mean_ln = pvalues.iter().map(|p| p.clamp(P_FLOOR, 1.0).ln()).sum::<f64>() / pvalues.len() as f64;
+    (1.0 + mean_ln).exp().min(1.0)
+}
+
+/// Does the piece match place the query residues where the whole-query match places them?
+/// Returns the number of piece residues mapped to the same target residue, if that is at least
+/// `MIN_NODES` and at least half of the piece match (so it is the same placement, not a
+/// different site of the same structure).
+fn piece_agreement(whole: &[ResidueMatch], positions: &[usize], hit: &PieceHit) -> Option<usize> {
+    if hit.residues.len() != positions.len() {
+        return None;
+    }
+    let (mut agree, mut matched) = (0usize, 0usize);
+    for (r, &pos) in hit.residues.iter().zip(positions) {
+        if r.is_some() {
+            matched += 1;
+            if whole.get(pos).map_or(false, |w| w == r) {
+                agree += 1;
+            }
+        }
+    }
+    (agree >= MIN_NODES && 2 * agree >= matched).then_some(agree)
+}
+
+/// MLP-score and E-value of the matches of a query longer than `MAX_NODES`, from its pieces.
+/// Per match and piece: the piece match on the same structure that agrees best with the match
+/// (most shared residues, then smaller P) gives that piece's P-value and score; no agreeing
+/// piece match gives P = 1 and score 0. `evalue` = number of matches x merged P, `mlp_score` =
+/// mean piece score.
+pub fn score_long_query_matches(matches: &mut [(usize, MatchResult)], pieces: &[QueryPiece]) {
+    let by_key: Vec<HashMap<usize, Vec<&PieceHit>>> = pieces.iter().map(|piece| {
+        let mut map: HashMap<usize, Vec<&PieceHit>> = HashMap::default();
+        for hit in &piece.hits {
+            map.entry(hit.key).or_default().push(hit);
+        }
+        map
+    }).collect();
+    let n_matches = matches.len() as f64;
+    matches.par_iter_mut().for_each(|(key, m)| {
+        let mut pvalues = Vec::with_capacity(pieces.len());
+        let mut score_sum = 0f32;
+        for (piece, map) in pieces.iter().zip(&by_key) {
+            let mut best: Option<(usize, &PieceHit)> = None;
+            for &hit in map.get(key).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if let Some(agree) = piece_agreement(&m.matching_residues, &piece.positions, hit) {
+                    let better = match best {
+                        None => true,
+                        Some((a, b)) => agree > a || (agree == a && hit.pvalue < b.pvalue),
+                    };
+                    if better {
+                        best = Some((agree, hit));
+                    }
+                }
+            }
+            match best {
+                Some((_, hit)) => { pvalues.push(hit.pvalue); score_sum += hit.probability; }
+                None => pvalues.push(1.0),
+            }
+        }
+        m.mlp_score = if pieces.is_empty() { f32::NAN } else { score_sum / pieces.len() as f32 };
+        m.evalue = if pieces.is_empty() { f64::NAN } else { (n_matches * merge_pvalues(&pvalues)).max(P_FLOOR) };
+    });
 }
 
 /// Best MLP-score and smallest E-value of each structure (key of the result tuple), from its
@@ -427,6 +558,70 @@ mod tests {
             assert_eq!(x.0, y.0);
             assert_eq!(x.1, y.1);
         }
+    }
+
+    #[test]
+    fn long_queries_are_cut_into_balanced_pieces() {
+        assert_eq!(piece_ranges(32), vec![0..32]);
+        assert_eq!(piece_ranges(33), vec![0..17, 17..33]);
+        assert_eq!(piece_ranges(41), vec![0..21, 21..41]);
+        assert_eq!(piece_ranges(70), vec![0..24, 24..47, 47..70]);
+        assert!(piece_ranges(0).is_empty());
+        for n in 1..200 {
+            let r = piece_ranges(n);
+            assert!(r.iter().all(|x| x.len() <= MAX_NODES && !x.is_empty()));
+            assert_eq!(r.iter().map(|x| x.len()).sum::<usize>(), n);
+        }
+    }
+
+    #[test]
+    fn merged_pvalue_is_e_times_the_geometric_mean() {
+        let e = std::f64::consts::E;
+        assert!((merge_pvalues(&[1e-8, 1e-8]) - e * 1e-8).abs() < 1e-12);
+        assert!((merge_pvalues(&[1e-8, 1.0]) - e * 1e-4).abs() < 1e-9);   // one piece missing
+        assert_eq!(merge_pvalues(&[0.5, 0.9]), 1.0);                       // capped
+        assert_eq!(merge_pvalues(&[]), 1.0);
+        assert!(merge_pvalues(&[1e-8, 1e-8]) < merge_pvalues(&[1e-8, 1.0]));
+    }
+
+    /// A whole-query match takes each piece's P-value from the piece match in the same placement
+    #[test]
+    fn long_query_matches_are_scored_from_agreeing_pieces() {
+        use crate::structure::chain_id::ChainId;
+        use crate::structure::metrics::StructureSimilarityMetrics;
+        let res = |i: u64| -> ResidueMatch { Some((ChainId::from_byte(b'A'), i)) };
+        let whole = |residues: Vec<ResidueMatch>| -> MatchResult<'static> {
+            let n = residues.len();
+            MatchResult::new("t", 0, 10.0, residues, 0.5, [[0.0; 3]; 3], [0.0; 3], Vec::new(), 0, 1000, n,
+                             StructureSimilarityMetrics::default())
+        };
+        // query of 6 residues in two pieces (slots 0..3 and 3..6); structure key 7
+        let full: Vec<ResidueMatch> = (100..106).map(res).collect();
+        let half: Vec<ResidueMatch> = vec![res(100), res(101), res(102), None, None, None];
+        let elsewhere: Vec<ResidueMatch> = (200..206).map(res).collect();
+        let mut matches = vec![(7, whole(full)), (7, whole(half)), (7, whole(elsewhere)), (8, whole((100..106).map(res).collect()))];
+        let hit = |key, residues: Vec<ResidueMatch>, p| PieceHit { key, residues, probability: 0.9, pvalue: p };
+        let pieces = vec![
+            QueryPiece { positions: vec![0, 1, 2], hits: vec![
+                hit(7, vec![res(100), res(101), res(102)], 1e-8),
+                hit(7, vec![res(300), res(301), res(302)], 1e-12),      // other site: must not be used
+            ] },
+            QueryPiece { positions: vec![3, 4, 5], hits: vec![hit(7, vec![res(103), res(104), res(105)], 1e-6)] },
+        ];
+        score_long_query_matches(&mut matches, &pieces);
+        let e = std::f64::consts::E;
+        let n = 4.0;
+        // both pieces agree
+        assert!((matches[0].1.evalue - n * e * (1e-8f64 * 1e-6).sqrt()).abs() < 1e-12, "{}", matches[0].1.evalue);
+        assert!((matches[0].1.mlp_score - 0.9).abs() < 1e-6);
+        // only the first piece is matched: the second counts as P = 1
+        assert!((matches[1].1.evalue - n * e * (1e-8f64).sqrt()).abs() < 1e-9, "{}", matches[1].1.evalue);
+        assert!((matches[1].1.mlp_score - 0.45).abs() < 1e-6);
+        // same structure, different placement, and another structure: no agreeing piece
+        assert_eq!(matches[2].1.evalue, n);
+        assert_eq!(matches[3].1.evalue, n);
+        assert_eq!(matches[3].1.mlp_score, 0.0);
+        assert!(matches[0].1.evalue < matches[1].1.evalue && matches[1].1.evalue < matches[2].1.evalue);
     }
 
     /// Printed MLP-score is the sigmoid of the logit; unscored stays NaN

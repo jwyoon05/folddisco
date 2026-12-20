@@ -281,8 +281,8 @@ fn build_structure_result_columns<'a>(
         Column::new("max_node_cov", "Max node coverage", |r: &StructureResult| (r.max_matching_node_count as u64).into()),
         Column::new("min_rmsd", "Min RMSD", |r: &StructureResult| Value::Float(r.min_rmsd_with_max_match, DEFAULT_FLOAT_PRECISION)),
         Column::new("structure_score", "matched^2 x sqrt(IDF) / (1 + RMSD)", |r: &StructureResult| Value::Float(r.structure_score(), DEFAULT_FLOAT_PRECISION)),
-        Column::new("mlp_score", "Best MLP-score (0-1) of the structure's matches", |r: &StructureResult| Value::Float(r.best_mlp_score, DEFAULT_FLOAT_PRECISION)),
-        Column::new("e_value", "Smallest MLP-score E-value of the structure's matches", |r: &StructureResult| Value::ScientificFloat(r.min_evalue, 4)),
+        Column::new("mlp_score", "Best MLP-score (0-1) of the structure's matches", |r: &StructureResult| if r.best_mlp_score.is_nan() { "NA".into() } else { Value::Float(r.best_mlp_score, DEFAULT_FLOAT_PRECISION) }),
+        Column::new("e_value", "Smallest MLP-score E-value of the structure's matches", |r: &StructureResult| if r.min_evalue.is_nan() { "NA".into() } else { Value::ScientificFloat(r.min_evalue, 4) }),
         Column::new("min_drmsd", "Min dRMSD", |r: &StructureResult| Value::Float(r.min_drmsd_with_max_match, DEFAULT_FLOAT_PRECISION)),
         Column::new("matching_residues", "Matching residues with RMSD", move |r: &StructureResult| {
             if r.matching_residues_processed.is_empty() {
@@ -312,9 +312,9 @@ fn build_match_result_columns<'a>(
         Column::new("idf", "IDF score", |r: &MatchResult| Value::Float(r.idf, DEFAULT_FLOAT_PRECISION)),
         Column::new("coverage_idf", "IDF x matched residue fraction", |r: &MatchResult| Value::Float(r.coverage_idf(), DEFAULT_FLOAT_PRECISION)),
         Column::new("match_score", "IDF x coverage^2 x TM-score", |r: &MatchResult| Value::Float(r.match_score(), DEFAULT_FLOAT_PRECISION)),
-        Column::new("mlp_score", "MLP-score (folddisco-NN probability, 0-1)", |r: &MatchResult| Value::Float(r.mlp_score, DEFAULT_FLOAT_PRECISION)),
+        Column::new("mlp_score", "MLP-score (folddisco-NN probability, 0-1)", |r: &MatchResult| if r.mlp_score.is_nan() { "NA".into() } else { Value::Float(r.mlp_score, DEFAULT_FLOAT_PRECISION) }),
         Column::new("rmsd", "RMSD", |r: &MatchResult| Value::Float(r.rmsd, DEFAULT_FLOAT_PRECISION)),
-        Column::new("e_value", "E-value of the MLP-score", |r: &MatchResult| Value::ScientificFloat(r.evalue, 4)),
+        Column::new("e_value", "E-value of the MLP-score", |r: &MatchResult| if r.evalue.is_nan() { "NA".into() } else { Value::ScientificFloat(r.evalue, 4) }),
         Column::new("u_matrix", "Rotation matrix", |r: &MatchResult| Value::Float3DMatrix(r.u_matrix, DEFAULT_FLOAT_PRECISION, ",")),
         Column::new("t_vector", "Translation vector", |r: &MatchResult| Value::Float3DVector(r.t_matrix, DEFAULT_FLOAT_PRECISION, ",")),
         Column::new("matching_residues", "Matching residues", move |r: &MatchResult| {
